@@ -28,9 +28,8 @@
 const char* const ww_vk_required_device_extensions[] = {
     /* VK_EXT_image_drm_format_modifier is deliberately NOT required:
      * GPUs without it (RADV GFX8) fall back to linear dma-bufs. */
-    "VK_EXT_external_memory_dma_buf", "VK_EXT_queue_family_foreign",
-    "VK_KHR_external_memory_fd",      "VK_KHR_external_semaphore_fd",
-    "VK_KHR_image_format_list",
+    "VK_EXT_external_memory_dma_buf", "VK_EXT_queue_family_foreign", "VK_KHR_external_memory_fd",
+    "VK_KHR_external_semaphore_fd",   "VK_KHR_image_format_list",
 };
 const uint32_t ww_vk_required_device_extension_count =
     (uint32_t)(sizeof(ww_vk_required_device_extensions) /
@@ -227,8 +226,7 @@ int ww_vk_backend_load(ww_vk_backend_t* backend, VkInstance instance,
         } while (0)
 
     /* The loader only returns entry points of *enabled* device extensions. */
-    backend->have_modifier_ext =
-        gdpa(device, "vkGetImageDrmFormatModifierPropertiesEXT") != NULL;
+    backend->have_modifier_ext = gdpa(device, "vkGetImageDrmFormatModifierPropertiesEXT") != NULL;
 
     /* Core device functions. */
     RESOLVE(vkCreateImage, PFN_vkCreateImage, "vkCreateImage");
@@ -365,9 +363,11 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
 
     memset(out, 0, sizeof(*out));
 
+    const bool use_modifier = backend->have_modifier_ext;
+
     ww_log(WAYWALLEN_LOG_DEBUG,
            "vk import: fourcc=0x%08x %ux%u modifier=0x%" PRIx64 " n_planes=%u fd0=%d "
-           "stride0=%u offset0=%u",
+           "stride0=%u offset0=%u tiling=%s",
            im->fourcc,
            im->width,
            im->height,
@@ -375,22 +375,22 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
            im->n_planes,
            im->fds[0],
            im->strides[0],
-           im->offsets[0]);
+           im->offsets[0],
+           use_modifier ? "DRM_FORMAT_MODIFIER_EXT" : "LINEAR");
+
+    if (! use_modifier && (im->modifier != WW_DRM_FORMAT_MOD_LINEAR || im->n_planes != 1u)) {
+        ww_log(WAYWALLEN_LOG_ERROR,
+               "vk import: VK_EXT_image_drm_format_modifier not enabled on VkDevice; "
+               "rejecting modifier=0x%" PRIx64 " n_planes=%u",
+               im->modifier,
+               im->n_planes);
+        return -ENOTSUP;
+    }
 
     VkFormat format = drm_fourcc_to_vk(im->fourcc);
     if (format == VK_FORMAT_UNDEFINED) {
         ww_log(WAYWALLEN_LOG_ERROR, "vk import: unsupported DRM fourcc 0x%08x", im->fourcc);
         return -EINVAL;
-    }
-
-    const bool use_modifier = backend->have_modifier_ext;
-    if (! use_modifier && (im->modifier != WW_DRM_FORMAT_MOD_LINEAR || im->n_planes != 1)) {
-        ww_log(WAYWALLEN_LOG_ERROR,
-               "vk import: modifier=0x%" PRIx64 " n_planes=%u requires "
-               "VK_EXT_image_drm_format_modifier",
-               im->modifier,
-               im->n_planes);
-        return -ENOTSUP;
     }
 
     /* Build per-plane layout descriptors. */
@@ -417,17 +417,16 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
     };
 
     VkImageCreateInfo image_ci = {
-        .sType                 = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .pNext                 = &ext_mem_info,
-        .imageType             = VK_IMAGE_TYPE_2D,
-        .format                = format,
-        .extent                = { im->width, im->height, 1 },
-        .mipLevels             = 1,
-        .arrayLayers           = 1,
-        .samples               = VK_SAMPLE_COUNT_1_BIT,
-        .tiling                = use_modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
-                                              : VK_IMAGE_TILING_LINEAR,
-        .usage                 = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext       = &ext_mem_info,
+        .imageType   = VK_IMAGE_TYPE_2D,
+        .format      = format,
+        .extent      = { im->width, im->height, 1 },
+        .mipLevels   = 1,
+        .arrayLayers = 1,
+        .samples     = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = use_modifier ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
+        .usage  = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         .sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 1,
         .pQueueFamilyIndices   = &backend->queue_family_index,
@@ -438,14 +437,15 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
     if (vr != VK_SUCCESS) {
         ww_log(WAYWALLEN_LOG_ERROR,
                "vk import: vkCreateImage failed: %s "
-               "(fourcc=0x%08x %ux%u modifier=0x%" PRIx64 " n_planes=%u tiling=%s)",
+               "(fourcc=0x%08x %ux%u modifier=0x%" PRIx64 " n_planes=%u) — "
+               "driver rejected the explicit modifier+plane layout; check "
+               "that the producer's modifier is in the importer's supported list",
                ww_vk_result_str(vr),
                im->fourcc,
                im->width,
                im->height,
                im->modifier,
-               im->n_planes,
-               use_modifier ? "DRM modifier" : "linear");
+               im->n_planes);
         if (vr == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) return -ENOTSUP;
         return -EIO;
     }
@@ -453,7 +453,7 @@ int ww_vk_import_dmabuf(const ww_vk_backend_t* backend, const ww_vk_dmabuf_impor
     if (! use_modifier) {
         /* Core linear tiling has a driver-chosen layout and we bind at offset zero. */
         const VkImageSubresource subresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
-        VkSubresourceLayout layout;
+        VkSubresourceLayout      layout;
         backend->vkGetImageSubresourceLayout(backend->device, out->image, &subresource, &layout);
         if (layout.rowPitch != im->strides[0] || layout.offset != im->offsets[0]) {
             ww_log(WAYWALLEN_LOG_ERROR,
@@ -773,6 +773,19 @@ int ww_vk_query_format_caps(const ww_vk_backend_t* backend, uint32_t want_featur
     for (size_t i = 0; i < sizeof(s_vk_fourcc_table) / sizeof(s_vk_fourcc_table[0]); ++i) {
         const struct ww_vk_fourcc_entry* e = &s_vk_fourcc_table[i];
 
+        if (! backend->have_modifier_ext) {
+            /* No modifier extension enabled on the VkDevice: only advertise
+             * LINEAR when linear tiling supports all requested features. */
+            VkFormatProperties2 props = { 0 };
+            props.sType               = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+            props.pNext               = NULL;
+            gpdfp2(backend->physical_device, e->vk_format, &props);
+            if ((props.formatProperties.linearTilingFeatures & want_features) == want_features) {
+                emit(e->fourcc, WW_DRM_FORMAT_MOD_LINEAR, 1u, user_data);
+            }
+            continue;
+        }
+
         /* Two-call idiom: first to learn modifier count, second to
          * fill the array. */
         VkDrmFormatModifierPropertiesListEXT list = { 0 };
@@ -783,15 +796,9 @@ int ww_vk_query_format_caps(const ww_vk_backend_t* backend, uint32_t want_featur
 
         VkFormatProperties2 props = { 0 };
         props.sType               = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
-        props.pNext               = backend->have_modifier_ext ? &list : NULL;
+        props.pNext               = &list;
 
         gpdfp2(backend->physical_device, e->vk_format, &props);
-        if (! backend->have_modifier_ext) {
-            if ((props.formatProperties.linearTilingFeatures & want_features) == want_features) {
-                emit(e->fourcc, WW_DRM_FORMAT_MOD_LINEAR, 1u, user_data);
-            }
-            continue;
-        }
         if (list.drmFormatModifierCount == 0) continue;
 
         VkDrmFormatModifierPropertiesEXT* entries = (VkDrmFormatModifierPropertiesEXT*)calloc(

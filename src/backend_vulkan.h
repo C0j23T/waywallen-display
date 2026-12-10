@@ -54,7 +54,7 @@ typedef struct ww_vk_backend {
     PFN_vkCreateImage                vkCreateImage;
     PFN_vkDestroyImage               vkDestroyImage;
     PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements;
-    PFN_vkGetImageSubresourceLayout   vkGetImageSubresourceLayout;
+    PFN_vkGetImageSubresourceLayout  vkGetImageSubresourceLayout;
     PFN_vkAllocateMemory             vkAllocateMemory;
     PFN_vkFreeMemory                 vkFreeMemory;
     PFN_vkBindImageMemory            vkBindImageMemory;
